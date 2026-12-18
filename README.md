@@ -89,7 +89,7 @@ The first message asks the agent to read the file. With nothing more to say, the
 
 | 이름 / Name | 실행하는 명령 / Command | 확인 / Checked |
 |---|---|---|
-| `agy` | `agy --add-dir "$HANDOFF_DIR" -i "$HANDOFF_PROMPT"` | agy 1.6.0에서 시작까지 확인. 로그인 전이라 기록을 읽는 것은 못 봤어요 / started with agy 1.6.0; not signed in, so not seen reading the file |
+| `agy` | `agy --add-dir "$HANDOFF_DIR" -i "$HANDOFF_PROMPT"` | agy 1.6.0에서 실행해 대화가 시작되는 것까지 확인. 기록을 읽고 답하는 것은 확인하지 않았어요 / ran with agy 1.6.0 and it started a conversation; reading the file and replying not checked |
 | `codex` | `codex "$HANDOFF_PROMPT"` | [소스](https://github.com/openai/codex/blob/main/codex-rs/tui/src/cli.rs)에서 확인, 실행 안 해 봄 / checked in its source, not run |
 | `gemini` | `gemini --include-directories "$HANDOFF_DIR" -i "$HANDOFF_PROMPT"` | [공식 문서](https://geminicli.com/docs/cli/cli-reference)에서 확인, 실행 안 해 봄 / checked in the docs, not run |
 | `copilot` | `copilot --add-dir "$HANDOFF_DIR" -i "$HANDOFF_PROMPT"` | 문서 요약 기준, 공식 페이지에서 다 확인 못 함 / from doc summaries, not fully confirmed |
