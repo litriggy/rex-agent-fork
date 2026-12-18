@@ -10,8 +10,9 @@ English: see [the short version at the end](#english).
 |---|---|---|
 | Rex 앱 | Rex 터미널에서 `echo $TERM_PROGRAM` → `rex` | Rex 1.0.1(서버와 Mac 앱), macOS에서 확인했어요 |
 | `rex` 명령 | Rex 터미널에서 `rex ls` | Rex 터미널에서는 Rex가 `rex`를 PATH에 넣어 줘요 |
-| 포크할 에이전트 | Claude Code는 `claude --version` | Claude Code 2.1.351, 2.1.352에서 확인했어요. Codex는 `codex fork`가 있는 버전이어야 해요 |
-| `jq` (넘기기에만) | `jq --version` | 최근 macOS에는 `/usr/bin/jq`가 들어 있어요. 없으면 `brew install jq` |
+| 포크할 에이전트 | Claude Code는 `claude --version` | Claude Code 2.1.351, 2.1.352, agy 1.6.0에서 확인했어요. Codex는 `codex fork <세션 ID>`가 있는 버전이어야 해요 |
+| `jq` (넘기기, agy 포크) | `jq --version` | 최근 macOS에는 `/usr/bin/jq`가 들어 있어요. 없으면 `brew install jq` |
+| `lsof` (Codex, agy 포크) | `ls /usr/sbin/lsof` | macOS에는 들어 있어요. Codex와 agy가 연 파일에서 대화 ID를 찾을 때 써요 |
 
 포크와 넘기기는 Rex가 새로 띄운 셸에서 에이전트를 실행해요. 이 셸은 로그인 셸 환경과 셸 설정 파일(zsh라면 `~/.zshrc`)을 읽으니, 새 터미널에서 그 에이전트 명령이 실행되면 충분해요. 미리 확인하려면:
 
@@ -108,14 +109,18 @@ rex config reload
 | 키를 눌러도 아무 일이 없어요 | `rex config reload`를 했는지, `rex keymap`에 그 키가 `client.key.forward`로 보이는지 확인해요. 이전 목록이 아직 떠 있는 앱(다른 기기 포함)에는 새 목록이 뜨지 않아요. 열린 목록을 닫고 다시 눌러요. |
 | 다른 탭이 포크돼요 | 키를 액션 이름이 아니라 `agent_fork.menu_key()`나 `agent_fork.key()`로 묶었는지 봐요. |
 | `이 탭에서 돌고 있는 에이전트를 찾지 못했어요` | 에이전트가 돌고 있는 탭에서 눌러요. 등록되지 않은 에이전트는 [README](README.md)의 "에이전트 추가·변경·숨기기"대로 `process`와 `fork`를 적어 등록해요. |
-| `밖에서 포크하는 명령이 없어요`, `agy는 그 화면에서 /fork를 입력해서 포크해요` | 그 에이전트는 밖에서 포크할 수 없어요. 에이전트 화면 안의 포크 기능(agy라면 `/fork`)을 쓰세요. |
+| `대화의 ID를 찾지 못했어요` | Codex와 agy는 첫 메시지를 보내야 대화가 생겨요. 메시지를 한 번 보낸 뒤 다시 눌러요. 그래도 뜨면 그 에이전트가 ID를 남기는 형식이 바뀌었을 수 있어요([README](README.md)의 "탭의 대화 찾기"). |
+| `밖에서 포크하는 명령이 없어요` | 그 에이전트는 밖에서 포크할 수 없어요. 에이전트 화면 안의 포크 기능을 쓰세요. |
+| 포크 탭에 `agy를 포크하려면 jq가 필요해요`가 떠요 | `jq`를 설치해요(1 참고). |
+| 포크 탭에 `agy 명령을 찾지 못했어요`가 떠요 | 1의 `fork-check` 명령을 `claude` 대신 `agy --version`으로 실행해서, 새 셸에서 `agy`가 실행되는지 확인해요. |
+| 포크 탭에 `agy가 포크하지 못했어요`나 `agy acp가 응답하지 않았어요`가 떠요 | agy가 알려 준 이유와 `agy acp`의 마지막 오류 줄이 함께 떠요. agy에 로그인돼 있는지 확인해요. |
 | 넘기기 목록에 에이전트가 없어요 | `rex do agent_fork_menu list=true`로 `found`를 봐요. 다른 곳에 설치했다면 `agent_fork.agents.<이름>.bin`에 전체 경로를 적어요. |
 | 포크 탭에 `명령이 실패했어요`가 떠요 | 명령이 10초 안에 실패하면 탭이 닫히지 않고 종료 코드와 명령을 보여 줘요. 종료 코드가 127이면 그 셸이 명령을 못 찾은 거예요. 1의 `fork-check` 명령으로 확인해요. |
 | 넘긴 에이전트가 로그인 화면에서 멈춰요 | 그 에이전트에 한 번 로그인해 두세요. |
 
 ## English
 
-**Requirements:** the Rex app (tested with Rex 1.0.1 on macOS), an agent started inside a Rex terminal (Claude Code 2.1.351–2.1.352 tested; Codex needs a version with `codex fork`), and `jq` for handoffs. Forks and handoffs start the agent in an interactive login shell, so its command must be on the `PATH` that shell sets up, for example from `~/.zshrc`.
+**Requirements:** the Rex app (tested with Rex 1.0.1 on macOS), an agent started inside a Rex terminal (Claude Code 2.1.351–2.1.352 and agy 1.6.0 tested; Codex needs a version with `codex fork <session ID>`), `jq` for handoffs and agy forks, and `lsof` (part of macOS) for Codex and agy forks. Codex and agy have a conversation to fork only after their first message. Forks and handoffs start the agent in an interactive login shell, so its command must be on the `PATH` that shell sets up, for example from `~/.zshrc`.
 
 **Install** the module into Rex's config folder, either by download or as a linked clone:
 

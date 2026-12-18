@@ -4,7 +4,9 @@
 --
 -- Finds the agent running in a terminal block and forks it with the agent's own
 -- fork command, in a new tab or a new Rex session: Claude Code with
--- `claude --resume <session ID> --fork-session`, Codex with `codex fork --last`.
+-- `claude --resume <session ID> --fork-session`, Codex with
+-- `codex fork <session ID>`, and agy through the session/fork method of its
+-- ACP server. The ID is that of the conversation open in the tab.
 -- A Claude Code conversation can also be handed to another coding agent
 -- installed on this machine: the conversation is written to a Markdown file and
 -- the agent starts with a prompt to read it.
@@ -36,8 +38,11 @@
 --   process    the program name that shows the agent is running in a tab
 --   path_part  text in the program's path that also shows it, for an agent
 --              whose program file has another name (Claude Code's versions)
---   fork       sh command line that forks it; $FORK_SESSION holds the session
---              ID when the module can find it (Claude Code only, today)
+--   session    how to find the ID of the conversation the agent has open:
+--              "claude", "codex" or "agy", or a function that takes the
+--              process (pid, cwd, argv0) and returns the ID
+--   fork       sh command line that forks it, run in the agent's folder;
+--              $FORK_SESSION holds the ID that session found
 --   latest     true when fork takes the most recent conversation in the folder
 --              rather than the one in the tab; the list says so
 --   fork_hint  what to say when the agent can't be forked from outside
@@ -64,19 +69,73 @@ local MAX_COUNT = 8
 
 local M = {}
 
+-- agy has no command-line flag for forking, but its ACP server (`agy acp`,
+-- the Agent Client Protocol over stdin and stdout) has session/fork: it copies
+-- the conversation to a new ID, as /fork does in agy's screen. This asks it for
+-- a fork of $FORK_SESSION, then opens the new conversation.
+local AGY_FORK = [==[
+echo "agy 대화를 포크하는 중이에요…"
+tmp= acp=
+# Says why the fork failed and waits for Enter. It ends with 0: the reason is
+# on screen, so the tab's wrapper needn't add its own.
+fail() {
+  printf '%s\n' "$1"
+  if [ -n "$acp" ]; then kill "$acp" 2>/dev/null; fi
+  if [ -n "$tmp" ] && [ -s "$tmp/err" ]; then tail -n 5 "$tmp/err"; fi
+  echo "Enter를 누르면 닫혀요."; read -r dummy
+  exit 0
+}
+command -v agy >/dev/null 2>&1 || fail "agy 명령을 찾지 못했어요."
+command -v jq >/dev/null 2>&1 || fail "agy를 포크하려면 jq가 필요해요."
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/rex-agent-fork-acp.XXXXXX") || fail "임시 폴더를 만들지 못했어요."
+trap 'rm -rf "$tmp"' EXIT
+# If agy acp ends early, writing to it fails instead of ending this script.
+trap '' PIPE
+mkfifo "$tmp/in" || fail "임시 파이프를 만들지 못했어요."
+agy acp < "$tmp/in" > "$tmp/out" 2> "$tmp/err" &
+acp=$!
+exec 3> "$tmp/in"
+# Prints the reply to request $1 once it comes, for up to 30 seconds.
+answer() {
+  n=0
+  while [ "$n" -lt 300 ]; do
+    line=$(jq -c --argjson id "$1" 'select(.id == $id and (has("result") or has("error")))' "$tmp/out" 2>/dev/null | head -n 1)
+    if [ -n "$line" ]; then printf '%s\n' "$line"; return 0; fi
+    kill -0 "$acp" 2>/dev/null || return 1
+    sleep 0.1
+    n=$((n + 1))
+  done
+  return 1
+}
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}' >&3
+answer 1 > /dev/null || fail "agy acp가 응답하지 않았어요."
+jq -cn --arg s "$FORK_SESSION" --arg c "$PWD" \
+  '{jsonrpc: "2.0", id: 2, method: "session/fork", params: {sessionId: $s, cwd: $c, mcpServers: []}}' >&3
+reply=$(answer 2)
+exec 3>&-
+new=$(printf '%s' "$reply" | jq -r '.result.sessionId // empty' 2>/dev/null)
+n=0
+while kill -0 "$acp" 2>/dev/null && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+[ -n "$new" ] || fail "agy가 포크하지 못했어요: $(printf '%s' "$reply" | jq -r '.error.message // "응답 없음"' 2>/dev/null)"
+kill "$acp" 2>/dev/null
+rm -rf "$tmp"
+trap - EXIT PIPE
+exec agy --conversation "$new"
+]==]
+
 M.agents = {
   claude = {
     title = "Claude", order = 0, process = "claude", path_part = "/claude/versions/",
-    fork = 'claude --resume "$FORK_SESSION" --fork-session',
+    session = "claude", fork = 'claude --resume "$FORK_SESSION" --fork-session',
   },
   agy = {
     title = "agy", order = 1, process = "agy",
-    fork_hint = "agy는 그 화면에서 /fork를 입력해서 포크해요",
+    session = "agy", fork = AGY_FORK,
     run = 'agy --add-dir "$HANDOFF_DIR" -i "$HANDOFF_PROMPT"',
   },
   codex = {
     title = "Codex", order = 2, process = "codex",
-    fork = "codex fork --last", latest = true,
+    session = "codex", fork = 'codex fork "$FORK_SESSION"',
     run = 'codex "$HANDOFF_PROMPT"',
   },
   gemini = {
@@ -180,12 +239,140 @@ local function runs_as(p, a)
     and (p.path or ""):find(a.path_part, 1, true) ~= nil
 end
 
+local UUID = "%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x"
+
+-- A process and its descendants, for a program that does its work in a child,
+-- such as Codex installed with npm.
+local function with_descendants(pid)
+  local pids, children = { pid }, {}
+  local r = rex.exec({ "/bin/ps", "-A", "-o", "pid=,ppid=" }, { timeout = 2 })
+  if r ~= nil and type(r.stdout) == "string" then
+    for child, parent in r.stdout:gmatch("(%d+)%s+(%d+)") do
+      parent = tonumber(parent)
+      children[parent] = children[parent] or {}
+      table.insert(children[parent], tonumber(child))
+    end
+  end
+  local i = 1
+  while i <= #pids and #pids < 32 do
+    for _, c in ipairs(children[pids[i]] or {}) do pids[#pids + 1] = c end
+    i = i + 1
+  end
+  return pids
+end
+
+-- The paths of the files that processes have open. -n and -P keep lsof from
+-- looking up the names of network addresses and ports, which can be slow.
+local function open_files(pids)
+  local lsof
+  for _, path in ipairs({ "/usr/sbin/lsof", "/usr/bin/lsof" }) do
+    if file_exists(path) then lsof = path break end
+  end
+  if lsof == nil then return {} end
+  local list = {}
+  for _, pid in ipairs(pids) do list[#list + 1] = tostring(pid) end
+  local r = rex.exec({ lsof, "-n", "-P", "-w", "-a", "-p", table.concat(list, ","), "-Fn" }, { timeout = 3 })
+  local out = {}
+  if r ~= nil and type(r.stdout) == "string" then
+    for path in r.stdout:gmatch("\nn([^\n]+)") do out[#out + 1] = path end
+  end
+  return out
+end
+
+-- How to find the conversation an agent process has open. Each takes the
+-- process and returns the ID, and may also return a name and a folder.
+local SESSION_FINDERS = {}
+
 -- Claude Code keeps ~/.claude/sessions/<pid>.json for each running process,
 -- with the ID and name of the conversation it is in.
-local function claude_session(pid)
-  local s = read_json(claude_dir() .. "/sessions/" .. tostring(pid) .. ".json")
-  if s ~= nil and type(s.sessionId) == "string" and s.sessionId ~= "" then return s end
+function SESSION_FINDERS.claude(p)
+  local s = read_json(claude_dir() .. "/sessions/" .. tostring(p.pid) .. ".json")
+  if s ~= nil and type(s.sessionId) == "string" and s.sessionId ~= "" then
+    return s.sessionId, s.name, s.cwd
+  end
   return nil
+end
+
+-- Whether a Codex session file belongs to a sub-agent or an internal task
+-- rather than to the conversation on screen. Its first line (session_meta)
+-- says so: a parent thread, a source of {"subagent": ...} or {"internal": ...},
+-- or a thread_source other than "user".
+local function codex_side_thread(path)
+  local f = io.open(path, "r")
+  if f == nil then return false end
+  local first = f:read("*l")
+  f:close()
+  local ok, line = pcall(rex.json.decode, first or "")
+  if not ok or type(line) ~= "table" or type(line.payload) ~= "table" then return false end
+  local meta = line.payload
+  if type(meta.parent_thread_id) == "string" then return true end
+  if type(meta.source) == "table" and (meta.source.subagent ~= nil or meta.source.internal ~= nil) then
+    return true
+  end
+  return type(meta.thread_source) == "string" and meta.thread_source ~= "user"
+end
+
+-- Codex keeps the session it is in open for writing, as
+-- ~/.codex/sessions/<date>/rollout-<time>-<session ID>.jsonl, from the first
+-- message on. Installed with npm, it runs as a child of node, so look in the
+-- process's children too. Sub-agents have files of their own; leave those out,
+-- and of the rest take the one written last.
+function SESSION_FINDERS.codex(p)
+  local found, main = {}, {}
+  for _, path in ipairs(open_files(with_descendants(p.pid))) do
+    local name = basename(path)
+    if path:find("/sessions/", 1, true) ~= nil and name:match("^rollout%-.*%.jsonl$")
+      and name:match(UUID .. "%.jsonl$") ~= nil then
+      found[#found + 1] = path
+      if not codex_side_thread(path) then main[#main + 1] = path end
+    end
+  end
+  if #main > 0 then found = main end
+  if #found > 1 then
+    local argv = { "/bin/ls", "-t" }
+    for _, path in ipairs(found) do argv[#argv + 1] = path end
+    local r = rex.exec(argv, { timeout = 2 })
+    local newest = r ~= nil and type(r.stdout) == "string" and r.stdout:match("^([^\n]+)") or nil
+    if newest ~= nil then found = { newest } end
+  end
+  if found[1] == nil then return nil end
+  return basename(found[1]):match("(" .. UUID .. ")%.jsonl$")
+end
+
+-- agy logs the conversations it opens to a file of its own, which it keeps
+-- open: ~/.gemini/antigravity-cli/log/cli-<time>.log, with lines such as
+-- "Created conversation <ID>", "Resuming conversation <ID>" and "Streaming
+-- conversation <ID>". The last one named is the conversation it opened last.
+function SESSION_FINDERS.agy(p)
+  local id
+  for _, path in ipairs(open_files({ p.pid })) do
+    if path:match("/log/cli%-[^/]*%.log$") then
+      local f = io.open(path, "r")
+      if f ~= nil then
+        for line in f:lines() do
+          local found = line:match("Forked conversation " .. UUID .. " %-> (" .. UUID .. ")")
+            or line:match("Streaming conversation (" .. UUID .. ")")
+            or line:match("Resuming conversation (" .. UUID .. ")")
+            or line:match("Created conversation (" .. UUID .. ")")
+          if found ~= nil then id = found end
+        end
+        f:close()
+      end
+    end
+  end
+  return id
+end
+
+-- What to suggest when a finder found no ID, by the finder's name.
+local SESSION_HINTS = {
+  claude = function() return claude_dir() .. "/sessions 에 그 프로세스의 파일이 있는지 확인해 보세요" end,
+  codex = "메시지를 한 번 보낸 뒤 다시 해 보세요",
+  agy = "메시지를 한 번 보낸 뒤 다시 해 보세요",
+}
+
+-- Whether an agent's fork needs the ID of the conversation in the tab.
+local function needs_session(a)
+  return type(a.fork) == "string" and a.fork:find("FORK_SESSION", 1, true) ~= nil and not a.latest
 end
 
 local function is_interpreter(p)
@@ -237,17 +424,25 @@ local function find_agent(block_id)
   if info.foreground ~= nil then procs[#procs + 1] = info.foreground end
   for _, p in ipairs(info.ancestors or {}) do procs[#procs + 1] = p end
   local names = agent_names()
-  local claude_without_id = false
+  -- An agent whose conversation ID wasn't found, in case nothing better is.
+  local without_id
   local function found(p, name)
-    local s = { agent = name, title = entry(name).title or name, cwd = p.cwd }
-    if name ~= "claude" then return s end
-    local reg = claude_session(p.pid)
-    if reg == nil then
-      claude_without_id = true
+    local a = entry(name)
+    local s = { agent = name, title = a.title or name, cwd = p.cwd }
+    local finder = a.session
+    if type(finder) == "string" then finder = SESSION_FINDERS[finder] end
+    if type(finder) == "function" then
+      local ok, id, label, cwd = pcall(finder, p)
+      if ok and type(id) == "string" and id ~= "" then
+        s.id = id
+        if type(label) == "string" and label ~= "" then s.name = label end
+        if (s.cwd == nil or s.cwd == "") and type(cwd) == "string" then s.cwd = cwd end
+      end
+    end
+    if s.id == nil and needs_session(a) then
+      without_id = without_id or s
       return nil
     end
-    s.id, s.name = reg.sessionId, reg.name
-    if s.cwd == nil or s.cwd == "" then s.cwd = reg.cwd end
     return s
   end
   for _, p in ipairs(procs) do
@@ -270,9 +465,7 @@ local function find_agent(block_id)
       end
     end
   end
-  if claude_without_id then
-    return nil, "Claude Code는 찾았지만 대화 ID를 찾지 못했어요 (" .. claude_dir() .. "/sessions)"
-  end
+  if without_id ~= nil then return without_id end
   return nil, "이 탭에서 돌고 있는 에이전트를 찾지 못했어요"
 end
 
@@ -289,8 +482,10 @@ end
 local function cannot_fork(s)
   local a = entry(s.agent)
   if a ~= nil and type(a.fork) == "string" and a.fork ~= "" then
-    if not a.latest and a.fork:find("FORK_SESSION", 1, true) ~= nil and s.id == nil then
-      return s.title .. " 대화의 ID를 찾지 못했어요"
+    if needs_session(a) and s.id == nil then
+      local hint = type(a.session) == "string" and SESSION_HINTS[a.session] or nil
+      if type(hint) == "function" then hint = hint() end
+      return s.title .. " 대화의 ID를 찾지 못했어요" .. (type(hint) == "string" and (". " .. hint) or "")
     end
     return nil
   end
@@ -401,7 +596,7 @@ while [ "$status" -ge 128 ] && [ -n "$(jobs -s)" ]; do
   status=$?
 done
 if [ "$status" -ne 0 ] && [ $(( $(date +%s) - started )) -lt 10 ]; then
-  printf '\n명령이 실패했어요 (종료 코드 %s): %s\n' "$status" "$run"
+  printf '\n명령이 실패했어요 (종료 코드 %s): %s\n' "$status" "${shown:-$run}"
   echo "Enter를 누르면 닫혀요."; read -r dummy
 fi
 exit "$status"
@@ -412,7 +607,7 @@ exit "$status"
 -- Arguments: transcript, filter, command, command line, then the HANDOFF_ values.
 local HANDOFF_SCRIPT = [==[
 umask 077
-transcript=$1 filter=$2 bin=$3 run=$4
+transcript=$1 filter=$2 bin=$3 run=$4 shown=
 HANDOFF_DIR=$5 HANDOFF_FILE=$6 HANDOFF_PROMPT=$7 HANDOFF_SESSION=$8 HANDOFF_CWD=$9
 export HANDOFF_DIR HANDOFF_FILE HANDOFF_PROMPT HANDOFF_SESSION HANDOFF_CWD
 if ! command -v "$bin" >/dev/null 2>&1; then
@@ -427,8 +622,20 @@ mkdir -p "$HANDOFF_DIR" || exit 1
 ]==] .. RUN
 
 -- Run by sh in the new tab: start the agent's fork command line.
--- Arguments: the session ID (may be empty), then the command line.
-local FORK_SCRIPT = 'FORK_SESSION=$1 run=$2\nexport FORK_SESSION\n' .. RUN
+-- Arguments: the session ID (may be empty), the command line, and how to show
+-- it in a message.
+local FORK_SCRIPT = 'FORK_SESSION=$1 run=$2 shown=$3\nexport FORK_SESSION\n' .. RUN
+
+-- A command line to show in a message: for a script, its last line, which
+-- starts the agent, rather than the whole script.
+local function shown_command(cmd)
+  if not cmd:find("\n", 1, true) then return cmd end
+  local last = ""
+  for line in cmd:gmatch("[^\n]+") do
+    if line:match("%S") then last = line end
+  end
+  return "… " .. (last:gsub("^%s+", ""))
+end
 
 local function handoff_layout(s, name, opts, transcript, index)
   local a = receiver(name)
@@ -453,7 +660,8 @@ local function fork_layout(s)
   return rex.layout.block{
     flavor = SHELL,
     options = {
-      command = { "/bin/sh", "-c", FORK_SCRIPT, "sh", s.id or "", entry(s.agent).fork },
+      command = { "/bin/sh", "-c", FORK_SCRIPT, "sh", s.id or "", entry(s.agent).fork,
+                  shown_command(entry(s.agent).fork) },
       interactive = true,
       cwd = s.cwd,
     },
@@ -495,6 +703,7 @@ local function launch(ctx, s, opts, new_session)
     if s.agent ~= "claude" then
       return nil, "다른 에이전트에게 넘기기는 지금 Claude Code 탭에서만 돼요"
     end
+    if s.id == nil then return nil, "Claude Code 대화의 ID를 찾지 못했어요" end
     transcript = transcript_path(s)
     if transcript == nil then return nil, "Claude Code 대화 기록 파일을 찾지 못했어요" end
   else
