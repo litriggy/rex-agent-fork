@@ -33,6 +33,14 @@
 -- for a new Rex session, agent (a name in agent_fork.agents, to hand a Claude
 -- Code conversation to), and note (what to ask that agent to do).
 --
+-- Language: the module speaks Korean or English, whichever comes first in the
+-- preferred languages of the Mac running the Rex server (elsewhere LC_ALL,
+-- LC_MESSAGES or LANG), and English when neither is there. Every Rex app
+-- connected to that server, an iPad's too, shows that language. To choose,
+-- set AGENT_FORK_LANG = "en" or "ko" above the require line: the file reads it
+-- as it loads, which is when the command palette gets the actions' names. The
+-- text is in STRINGS below.
+--
 -- Agents: agent_fork.agents maps a name to a table with these fields:
 --   title      the name shown in the list
 --   process    the program name that shows the agent is running in a tab
@@ -57,6 +65,10 @@
 --   agent_fork.agents.aider = { title = "Aider", run = 'aider --read "$HANDOFF_FILE"' }
 --   agent_fork.agents.gemini = nil
 --
+-- The first message of a handoff is in agent_fork.prompt, agent_fork.request
+-- and agent_fork.request_with_note, in the module's language. Change them in
+-- init.lua to replace it, using {file}, {cwd}, {request} and {note}.
+--
 -- Actions, for the command palette and `rex do`:
 --   agent_fork          fork into a new tab of this session
 --   agent_fork_session  fork into a new Rex session
@@ -69,12 +81,175 @@ local MAX_COUNT = 8
 
 local M = {}
 
+-- What the module shows and writes, by language: the actions' names in the
+-- command palette, the list, messages, what fork tabs print, the headings of a
+-- handed-off conversation, and the first message of a handoff. {name} parts
+-- are filled in. A key missing from a language is taken from English.
+local STRINGS = {}
+
+STRINGS.en = {
+  action_tab = "Fork Agent into New Tab",
+  action_tab_about = "Fork the agent running in the tab into a new tab of this session. With agent, hand the Claude Code conversation to that agent.",
+  action_session = "Fork Agent into New Session",
+  action_session_about = "Fork the agent running in the tab into a new Rex session.",
+  action_menu = "Fork Agent…",
+  action_menu_about = "Choose a new tab, a new session or another agent, then fork.",
+
+  list_title = "Fork {name}",
+  where = "Where should it continue?",
+  item_tab = "Fork {agent} in a new tab",
+  item_tab_about = "Continues this conversation",
+  item_session = "Fork {agent} in a new Rex session",
+  item_session_about = "Makes a new session for the fork",
+  item_latest_about = "Forks the conversation last used in this folder",
+  item_agent = "Hand off to another agent",
+  item_agent_about = "Choose from the agents installed here",
+  item_details = "More options…",
+  item_details_about = "Name, count, what to tell the agent",
+  details_title = "More options",
+  agent_title = "Hand off to which agent?",
+  agent_placeholder = "Installed agents",
+  name_tab = "Tab name",
+  name_session = "Session name",
+  next = "Next",
+  note_title = "What to tell {agent}",
+  note_placeholder = "Leave empty to have it read the conversation, sum it up and wait",
+  hand_off = "Hand off",
+  count_title = "How many?",
+  count_item = "{n}",
+  ok = "OK",
+  fork_label = "{name} fork",
+
+  not_terminal = "Not a terminal tab, or its process couldn't be read: {error}",
+  no_agent_in_tab = "No agent found running in this tab",
+  no_agent_in_tab_hint = "Press it in a tab where an agent is running",
+  no_id = "Couldn't find the ID of the {agent} conversation",
+  hint_claude = "Check that {dir} has a file for that process",
+  hint_message = "Send it a message, then try again",
+  no_fork = "{agent} has no command for forking from outside",
+  bad_count = "count goes from 1 to {max}",
+  not_receiver = "Not an agent that takes handoffs: {agent} (those that do: {list})",
+  claude_only = "Handing off to another agent works only from Claude Code tabs for now",
+  no_transcript = "Couldn't find the Claude Code conversation's file",
+  latest_one = "{agent} forks the latest conversation, so only one at a time",
+  no_session = "Couldn't create the new session: {error}",
+  no_tab = "Couldn't create the tab: {error}",
+  bad_start = "start is one of tab, session, agent and details, not {start}",
+  fork_failed = "Couldn't fork: {error}",
+  no_installed_agent = "No installed agent found",
+  no_installed_agent_hint = "rex do agent_fork_menu list=true shows the agents it looks for",
+  list_failed = "Couldn't open the fork list: {error}",
+
+  close = "Press Enter to close.",
+  failed = "The command failed",
+  exit_code = "exit code",
+  not_found = "Command \"{command}\" not found. Install it, then check that it runs in a new terminal.",
+  agy_forking = "Forking the agy conversation…",
+  agy_needs_jq = "Forking agy needs jq.",
+  no_temp = "Couldn't make temporary files.",
+  acp_silent = "agy acp didn't answer.",
+  agy_failed = "agy couldn't fork",
+  no_reply = "no reply",
+
+  md_title = "Claude Code conversation",
+  md_session = "Session",
+  md_folder = "Folder",
+  md_user = "User",
+  md_tool = "Tool",
+
+  -- The first message an agent gets in a handoff. {file}, {cwd} and {request}
+  -- are filled in; {request} is request, or request_with_note when there is a
+  -- note. Without a note the agent only reads and waits, so it doesn't start
+  -- changing files while the Claude session may still be working on them.
+  prompt = "Please take over the work I was doing in Claude Code. The conversation with Claude, with a summary of each tool call, is in {file}. The working folder is {cwd}. {request}",
+  request = "First read it, briefly sum up what has been done and what is left, then wait for my instructions.",
+  request_with_note = "First read it to see how far the work got, then carry on with this request: {note}",
+}
+
+STRINGS.ko = {
+  action_tab = "에이전트 포크: 새 탭",
+  action_tab_about = "탭에서 돌고 있는 에이전트를 이 세션의 새 탭에 포크해요. agent를 주면 Claude Code 대화를 그 에이전트에게 넘겨요.",
+  action_session = "에이전트 포크: 새 세션",
+  action_session_about = "탭에서 돌고 있는 에이전트를 새 Rex 세션에 포크해요.",
+  action_menu = "에이전트 포크…",
+  action_menu_about = "새 탭, 새 세션, 다른 에이전트 가운데 어디서 이어갈지 고른 뒤 포크해요.",
+
+  list_title = "{name} 포크",
+  where = "어디서 이어갈까요?",
+  item_tab = "새 탭에서 {agent} 포크",
+  item_tab_about = "이 대화를 이어받아요",
+  item_session = "새 Rex 세션에서 {agent} 포크",
+  item_session_about = "세션을 새로 만들어 포크",
+  item_latest_about = "이 폴더에서 가장 최근에 쓴 대화를 포크해요",
+  item_agent = "다른 에이전트에게 넘기기",
+  item_agent_about = "설치된 에이전트를 찾아서 골라요",
+  item_details = "세부 설정…",
+  item_details_about = "이름, 개수, 에이전트에게 할 말",
+  details_title = "세부 설정",
+  agent_title = "어느 에이전트에게 넘길까요?",
+  agent_placeholder = "설치된 에이전트",
+  name_tab = "탭 이름",
+  name_session = "세션 이름",
+  next = "다음",
+  note_title = "{agent}에게 할 말",
+  note_placeholder = "비워 두면 기록을 읽고 정리한 뒤 지시를 기다려요",
+  hand_off = "넘기기",
+  count_title = "몇 개 띄울까요?",
+  count_item = "{n}개",
+  ok = "확인",
+  fork_label = "{name} 포크",
+
+  not_terminal = "터미널 탭이 아니거나 프로세스를 읽지 못했어요: {error}",
+  no_agent_in_tab = "이 탭에서 돌고 있는 에이전트를 찾지 못했어요",
+  no_agent_in_tab_hint = "포크할 에이전트가 돌고 있는 탭에서 눌러 주세요",
+  no_id = "{agent} 대화의 ID를 찾지 못했어요",
+  hint_claude = "{dir} 에 그 프로세스의 파일이 있는지 확인해 보세요",
+  hint_message = "메시지를 한 번 보낸 뒤 다시 해 보세요",
+  no_fork = "이 에이전트({agent})는 밖에서 포크하는 명령이 없어요",
+  bad_count = "count는 1부터 {max}까지예요",
+  not_receiver = "넘길 수 있는 에이전트가 아니에요: {agent} (넘길 수 있는 것: {list})",
+  claude_only = "다른 에이전트에게 넘기기는 지금 Claude Code 탭에서만 돼요",
+  no_transcript = "Claude Code 대화 기록 파일을 찾지 못했어요",
+  latest_one = "{agent} 포크는 가장 최근 대화를 가져와서 한 번에 하나만 돼요",
+  no_session = "새 세션을 만들지 못했어요: {error}",
+  no_tab = "탭을 만들지 못했어요: {error}",
+  bad_start = "start는 tab, session, agent, details 가운데 하나예요: {start}",
+  fork_failed = "포크하지 못했어요: {error}",
+  no_installed_agent = "설치된 에이전트를 찾지 못했어요",
+  no_installed_agent_hint = "rex do agent_fork_menu list=true 로 찾는 에이전트를 볼 수 있어요",
+  list_failed = "포크 목록을 열지 못했어요: {error}",
+
+  close = "Enter를 누르면 닫혀요.",
+  failed = "명령이 실패했어요",
+  exit_code = "종료 코드",
+  not_found = "\"{command}\" 명령을 찾지 못했어요. 설치한 뒤 새 터미널에서 실행되는지 확인해 주세요.",
+  agy_forking = "agy 대화를 포크하는 중이에요…",
+  agy_needs_jq = "agy를 포크하려면 jq가 필요해요.",
+  no_temp = "임시 파일을 만들지 못했어요.",
+  acp_silent = "agy acp가 응답하지 않았어요.",
+  agy_failed = "agy가 포크하지 못했어요",
+  no_reply = "응답 없음",
+
+  md_title = "Claude Code 대화 기록",
+  md_session = "세션",
+  md_folder = "폴더",
+  md_user = "사용자",
+  md_tool = "도구",
+
+  prompt = "Claude Code에서 하던 작업을 이어받아 줘. 사용자와 Claude가 주고받은 말과 도구 호출 요약이 {file} 에 있어. 작업 폴더는 {cwd} 야. {request}",
+  request = "먼저 기록을 읽고 지금까지 한 일과 남은 일을 짧게 정리한 다음, 내 지시를 기다려.",
+  request_with_note = "먼저 기록을 읽고 어디까지 했는지 파악한 다음, 이 요청대로 이어서 해 줘: {note}",
+}
+
+M.strings = STRINGS
+
 -- agy has no command-line flag for forking, but its ACP server (`agy acp`,
 -- the Agent Client Protocol over stdin and stdout) has session/fork: it copies
 -- the conversation to a new ID, as /fork does in agy's screen. This asks it for
--- a fork of $FORK_SESSION, then opens the new conversation.
+-- a fork of $FORK_SESSION, then opens the new conversation. The msg_ variables
+-- are set before it, in the module's language (see fork_layout).
 local AGY_FORK = [==[
-echo "agy 대화를 포크하는 중이에요…"
+printf '%s\n' "$msg_forking"
 tmp= acp=
 # Says why the fork failed and waits for Enter. It ends with 0: the reason is
 # on screen, so the tab's wrapper needn't add its own.
@@ -82,16 +257,16 @@ fail() {
   printf '%s\n' "$1"
   if [ -n "$acp" ]; then kill "$acp" 2>/dev/null; fi
   if [ -n "$tmp" ] && [ -s "$tmp/err" ]; then tail -n 5 "$tmp/err"; fi
-  echo "Enter를 누르면 닫혀요."; read -r dummy
+  printf '%s\n' "$msg_close"; read -r dummy
   exit 0
 }
-command -v agy >/dev/null 2>&1 || fail "agy 명령을 찾지 못했어요."
-command -v jq >/dev/null 2>&1 || fail "agy를 포크하려면 jq가 필요해요."
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/rex-agent-fork-acp.XXXXXX") || fail "임시 폴더를 만들지 못했어요."
+command -v agy >/dev/null 2>&1 || fail "$msg_no_agy"
+command -v jq >/dev/null 2>&1 || fail "$msg_no_jq"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/rex-agent-fork-acp.XXXXXX") || fail "$msg_no_temp"
 trap 'rm -rf "$tmp"' EXIT
 # If agy acp ends early, writing to it fails instead of ending this script.
 trap '' PIPE
-mkfifo "$tmp/in" || fail "임시 파이프를 만들지 못했어요."
+mkfifo "$tmp/in" || fail "$msg_no_temp"
 agy acp < "$tmp/in" > "$tmp/out" 2> "$tmp/err" &
 acp=$!
 exec 3> "$tmp/in"
@@ -108,7 +283,7 @@ answer() {
   return 1
 }
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}' >&3
-answer 1 > /dev/null || fail "agy acp가 응답하지 않았어요."
+answer 1 > /dev/null || fail "$msg_acp_silent"
 jq -cn --arg s "$FORK_SESSION" --arg c "$PWD" \
   '{jsonrpc: "2.0", id: 2, method: "session/fork", params: {sessionId: $s, cwd: $c, mcpServers: []}}' >&3
 reply=$(answer 2)
@@ -116,7 +291,10 @@ exec 3>&-
 new=$(printf '%s' "$reply" | jq -r '.result.sessionId // empty' 2>/dev/null)
 n=0
 while kill -0 "$acp" 2>/dev/null && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
-[ -n "$new" ] || fail "agy가 포크하지 못했어요: $(printf '%s' "$reply" | jq -r '.error.message // "응답 없음"' 2>/dev/null)"
+if [ -z "$new" ]; then
+  why=$(printf '%s' "$reply" | jq -r '.error.message // empty' 2>/dev/null)
+  fail "$msg_agy_failed: ${why:-$msg_no_reply}"
+fi
 kill "$acp" 2>/dev/null
 rm -rf "$tmp"
 trap - EXIT PIPE
@@ -156,15 +334,6 @@ M.agents = {
   },
 }
 
--- The first message an agent gets in a handoff. {file}, {cwd} and {request} are
--- filled in; {request} is M.request, or M.request_with_note when there is a
--- note. Without a note the agent only reads and waits, so it doesn't start
--- changing files while the Claude session may still be working on them.
-M.prompt = "Claude Code에서 하던 작업을 이어받아 줘. 사용자와 Claude가 주고받은 말과"
-  .. " 도구 호출 요약이 {file} 에 있어. 작업 폴더는 {cwd} 야. {request}"
-M.request = "먼저 기록을 읽고 지금까지 한 일과 남은 일을 짧게 정리한 다음, 내 지시를 기다려."
-M.request_with_note = "먼저 기록을 읽고 어디까지 했는지 파악한 다음, 이 요청대로 이어서 해 줘: {note}"
-
 local function claude_dir()
   local dir = os.getenv("CLAUDE_CONFIG_DIR")
   if dir == nil or dir == "" then
@@ -191,6 +360,73 @@ end
 -- Fills {name} in a template. Inserted text is not searched again.
 local function fill(template, vars)
   return (template:gsub("{(%w+)}", function(k) return vars[k] end))
+end
+
+-- The STRINGS language for a tag such as "ko-KR", "en" or "ko_KR.UTF-8", or nil.
+local function language_of(tag)
+  local code = type(tag) == "string" and tag:match("^%s*(%a+)") or nil
+  if code ~= nil and type(STRINGS[code:lower()]) == "table" then return code:lower() end
+  return nil
+end
+
+-- The language to use, chosen once as the file loads, since the command
+-- palette gets the actions' names then: AGENT_FORK_LANG if init.lua sets it
+-- above the require line, else the first of the Mac's preferred languages that
+-- STRINGS has, else LC_ALL, LC_MESSAGES or LANG, else English. The Mac's
+-- setting comes first because the Rex server usually runs without LANG.
+local function choose_language()
+  local chosen = rawget(_G, "AGENT_FORK_LANG")
+  if chosen ~= nil then return language_of(chosen) or "en" end
+  if file_exists("/usr/bin/defaults") then
+    local ok, r = pcall(rex.exec, { "/usr/bin/defaults", "read", "-g", "AppleLanguages" }, { timeout = 2 })
+    if ok and r ~= nil and type(r.stdout) == "string" then
+      for tag in r.stdout:gmatch('[(,]%s*"?(%a[%w_-]*)') do
+        local lang = language_of(tag)
+        if lang ~= nil then return lang end
+      end
+    end
+  end
+  for _, name in ipairs({ "LC_ALL", "LC_MESSAGES", "LANG" }) do
+    local value = os.getenv(name)
+    if value ~= nil and value ~= "" then return language_of(value) or "en" end
+  end
+  return "en"
+end
+
+local LANG = choose_language()
+
+-- The text for key in the module's language, with {name} parts filled in.
+local function T(key, vars)
+  local texts = STRINGS[LANG]
+  local text = (type(texts) == "table" and texts[key]) or STRINGS.en[key] or key
+  if vars ~= nil then text = fill(text, vars) end
+  return text
+end
+
+-- The first message of a handoff, in the module's language, for init.lua to
+-- read or change.
+M.prompt = T("prompt")
+M.request = T("request")
+M.request_with_note = T("request_with_note")
+
+-- The first message of a handoff, or a part of it: agent_fork.prompt,
+-- agent_fork.request or agent_fork.request_with_note, else STRINGS.
+local function handoff_text(key, vars)
+  local custom = M[key]
+  if type(custom) == "string" and custom ~= "" then return fill(custom, vars) end
+  return T(key, vars)
+end
+
+-- Shell lines that set variables to text, quoted for sh, in name order.
+local function sh_vars(vars)
+  local names = {}
+  for name in pairs(vars) do names[#names + 1] = name end
+  table.sort(names)
+  local lines = {}
+  for _, name in ipairs(names) do
+    lines[#lines + 1] = name .. "='" .. (tostring(vars[name]):gsub("'", "'\\''")) .. "'\n"
+  end
+  return table.concat(lines)
 end
 
 local function basename(path)
@@ -365,9 +601,9 @@ end
 
 -- What to suggest when a finder found no ID, by the finder's name.
 local SESSION_HINTS = {
-  claude = function() return claude_dir() .. "/sessions 에 그 프로세스의 파일이 있는지 확인해 보세요" end,
-  codex = "메시지를 한 번 보낸 뒤 다시 해 보세요",
-  agy = "메시지를 한 번 보낸 뒤 다시 해 보세요",
+  claude = function() return T("hint_claude", { dir = claude_dir() .. "/sessions" }) end,
+  codex = function() return T("hint_message") end,
+  agy = function() return T("hint_message") end,
 }
 
 -- Whether an agent's fork needs the ID of the conversation in the tab.
@@ -418,7 +654,7 @@ end
 local function find_agent(block_id)
   local info, err = rex.block.call(TERMINAL, "process", { block_id = block_id })
   if info == nil then
-    return nil, "터미널 탭이 아니거나 프로세스를 읽지 못했어요: " .. tostring(err)
+    return nil, T("not_terminal", { error = tostring(err) })
   end
   local procs = {}
   if info.foreground ~= nil then procs[#procs + 1] = info.foreground end
@@ -466,7 +702,7 @@ local function find_agent(block_id)
     end
   end
   if without_id ~= nil then return without_id end
-  return nil, "이 탭에서 돌고 있는 에이전트를 찾지 못했어요"
+  return nil, T("no_agent_in_tab")
 end
 
 local function source_name(s)
@@ -475,7 +711,7 @@ end
 
 local function default_label(s, agent)
   if agent ~= nil then return source_name(s) .. " → " .. agent_title(agent) end
-  return source_name(s) .. " 포크"
+  return T("fork_label", { name = source_name(s) })
 end
 
 -- Why the agent in a tab can't be forked from outside, or nil when it can.
@@ -485,12 +721,12 @@ local function cannot_fork(s)
     if needs_session(a) and s.id == nil then
       local hint = type(a.session) == "string" and SESSION_HINTS[a.session] or nil
       if type(hint) == "function" then hint = hint() end
-      return s.title .. " 대화의 ID를 찾지 못했어요" .. (type(hint) == "string" and (". " .. hint) or "")
+      return T("no_id", { agent = s.title }) .. (type(hint) == "string" and (". " .. hint) or "")
     end
     return nil
   end
   if a ~= nil and a.fork_hint ~= nil then return a.fork_hint end
-  return "이 에이전트(" .. s.title .. ")는 밖에서 포크하는 명령이 없어요"
+  return T("no_fork", { agent = s.title })
 end
 
 -- Where to look for agent commands. The Rex server's own PATH is usually short,
@@ -563,6 +799,7 @@ end
 
 -- Turns a Claude Code transcript (JSON lines) into Markdown: what the person
 -- and Claude wrote, and a line for each tool call. Tool output is left out.
+-- $user and $tool are the headings, in the module's language.
 local TRANSCRIPT_TO_MARKDOWN = [==[
 fromjson?
 | select(type == "object" and (.type == "user" or .type == "assistant"))
@@ -576,9 +813,9 @@ fromjson?
       elif .type == "tool_use" then {who: "tool", text: (.name + " " + ((.input | tojson) | .[0:300]))}
       else empty end
   else empty end
-| if .who == "user" then "\n## 사용자\n\n" + .text
+| if .who == "user" then "\n## " + $user + "\n\n" + .text
   elif .who == "assistant" then "\n## Claude\n\n" + .text
-  else "- 도구: " + .text end
+  else "- " + $tool + ": " + .text end
 ]==]
 
 -- The end of the scripts below: run the command line in $run. If it fails
@@ -586,6 +823,7 @@ fromjson?
 -- With job control (set -m) the agent gets the terminal to itself, as it would
 -- from a shell, so Rex sees it as the tab's program and the tab can be forked
 -- again. A Ctrl+Z that stops it resumes it, since there is no shell to go to.
+-- The msg_ variables are set before the script (see run_texts).
 local RUN = [==[
 set -m
 started=$(date +%s)
@@ -596,8 +834,8 @@ while [ "$status" -ge 128 ] && [ -n "$(jobs -s)" ]; do
   status=$?
 done
 if [ "$status" -ne 0 ] && [ $(( $(date +%s) - started )) -lt 10 ]; then
-  printf '\n명령이 실패했어요 (종료 코드 %s): %s\n' "$status" "${shown:-$run}"
-  echo "Enter를 누르면 닫혀요."; read -r dummy
+  printf '\n%s (%s %s): %s\n' "$msg_failed" "$msg_exit_code" "$status" "${shown:-$run}"
+  printf '%s\n' "$msg_close"; read -r dummy
 fi
 exit "$status"
 ]==]
@@ -611,13 +849,16 @@ transcript=$1 filter=$2 bin=$3 run=$4 shown=
 HANDOFF_DIR=$5 HANDOFF_FILE=$6 HANDOFF_PROMPT=$7 HANDOFF_SESSION=$8 HANDOFF_CWD=$9
 export HANDOFF_DIR HANDOFF_FILE HANDOFF_PROMPT HANDOFF_SESSION HANDOFF_CWD
 if ! command -v "$bin" >/dev/null 2>&1; then
-  printf '"%s" 명령을 찾지 못했어요. 설치한 뒤 새 터미널에서 실행되는지 확인해 주세요.\n' "$bin"
-  echo "Enter를 누르면 닫혀요."; read -r dummy; exit 1
+  printf '%s\n%s\n' "$msg_not_found" "$msg_close"; read -r dummy; exit 1
 fi
 mkdir -p "$HANDOFF_DIR" || exit 1
 {
-  printf '# Claude Code 대화 기록\n\n- 세션: %s\n- 폴더: %s\n' "$HANDOFF_SESSION" "$HANDOFF_CWD"
-  if command -v jq >/dev/null 2>&1; then jq -r -R "$filter" "$transcript"; else cat "$transcript"; fi
+  printf '# %s\n\n- %s: %s\n- %s: %s\n' "$md_title" "$md_session" "$HANDOFF_SESSION" "$md_folder" "$HANDOFF_CWD"
+  if command -v jq >/dev/null 2>&1; then
+    jq -r -R --arg user "$md_user" --arg tool "$md_tool" "$filter" "$transcript"
+  else
+    cat "$transcript"
+  fi
 } > "$HANDOFF_FILE" || exit 1
 ]==] .. RUN
 
@@ -625,6 +866,21 @@ mkdir -p "$HANDOFF_DIR" || exit 1
 -- Arguments: the session ID (may be empty), the command line, and how to show
 -- it in a message.
 local FORK_SCRIPT = 'FORK_SESSION=$1 run=$2 shown=$3\nexport FORK_SESSION\n' .. RUN
+
+-- The messages RUN prints, as shell variables.
+local function run_texts()
+  return { msg_failed = T("failed"), msg_exit_code = T("exit_code"), msg_close = T("close") }
+end
+
+-- The messages AGY_FORK prints, as shell variables.
+local function agy_texts()
+  return {
+    msg_forking = T("agy_forking"), msg_close = T("close"),
+    msg_no_agy = T("not_found", { command = "agy" }), msg_no_jq = T("agy_needs_jq"),
+    msg_no_temp = T("no_temp"), msg_acp_silent = T("acp_silent"),
+    msg_agy_failed = T("agy_failed"), msg_no_reply = T("no_reply"),
+  }
+end
 
 -- A command line to show in a message: for a script, its last line, which
 -- starts the agent, rather than the whole script.
@@ -639,15 +895,20 @@ end
 
 local function handoff_layout(s, name, opts, transcript, index)
   local a = receiver(name)
+  local bin = receiver_bin(a) or ""
   local base = (os.getenv("TMPDIR") or "/tmp"):gsub("/$", "") .. "/rex-agent-fork"
   local dir = string.format("%s/%s-%d-%d", base, s.id, os.time(), index)
   local vars = { file = dir .. "/conversation.md", cwd = s.cwd or "", note = opts.note or "" }
-  vars.request = fill(vars.note ~= "" and M.request_with_note or M.request, vars)
+  vars.request = handoff_text(vars.note ~= "" and "request_with_note" or "request", vars)
+  local texts = run_texts()
+  texts.msg_not_found = T("not_found", { command = bin })
+  texts.md_title, texts.md_session, texts.md_folder = T("md_title"), T("md_session"), T("md_folder")
+  texts.md_user, texts.md_tool = T("md_user"), T("md_tool")
   return rex.layout.block{
     flavor = SHELL,
     options = {
-      command = { "/bin/sh", "-c", HANDOFF_SCRIPT, "sh", transcript, TRANSCRIPT_TO_MARKDOWN,
-                  receiver_bin(a), a.run, dir, vars.file, fill(M.prompt, vars),
+      command = { "/bin/sh", "-c", sh_vars(texts) .. HANDOFF_SCRIPT, "sh", transcript, TRANSCRIPT_TO_MARKDOWN,
+                  bin, a.run, dir, vars.file, handoff_text("prompt", vars),
                   s.id, s.cwd or "" },
       -- Read ~/.zshrc too, so the agent is found on the PATH it sets.
       interactive = true,
@@ -657,11 +918,15 @@ local function handoff_layout(s, name, opts, transcript, index)
 end
 
 local function fork_layout(s)
+  local fork = entry(s.agent).fork
+  local run = fork
+  -- The built-in agy script prints messages of its own.
+  if fork == AGY_FORK then run = sh_vars(agy_texts()) .. fork end
   return rex.layout.block{
     flavor = SHELL,
     options = {
-      command = { "/bin/sh", "-c", FORK_SCRIPT, "sh", s.id or "", entry(s.agent).fork,
-                  shown_command(entry(s.agent).fork) },
+      command = { "/bin/sh", "-c", sh_vars(run_texts()) .. FORK_SCRIPT, "sh", s.id or "", run,
+                  shown_command(fork) },
       interactive = true,
       cwd = s.cwd,
     },
@@ -687,7 +952,7 @@ end
 local function launch(ctx, s, opts, new_session)
   local count = math.floor(tonumber(opts.count) or 1)
   if count < 1 or count > MAX_COUNT then
-    return nil, "count는 1부터 " .. MAX_COUNT .. "까지예요"
+    return nil, T("bad_count", { max = MAX_COUNT })
   end
   local agent = opts.agent
   if agent == "" or agent == s.agent then agent = nil end
@@ -698,19 +963,19 @@ local function launch(ctx, s, opts, new_session)
       for _, name in ipairs(agent_names()) do
         if receiver(name) ~= nil then names[#names + 1] = name end
       end
-      return nil, "넘길 수 있는 에이전트가 아니에요: " .. tostring(agent) .. " (넘길 수 있는 것: " .. table.concat(names, ", ") .. ")"
+      return nil, T("not_receiver", { agent = tostring(agent), list = table.concat(names, ", ") })
     end
     if s.agent ~= "claude" then
-      return nil, "다른 에이전트에게 넘기기는 지금 Claude Code 탭에서만 돼요"
+      return nil, T("claude_only")
     end
-    if s.id == nil then return nil, "Claude Code 대화의 ID를 찾지 못했어요" end
+    if s.id == nil then return nil, T("no_id", { agent = "Claude Code" }) end
     transcript = transcript_path(s)
-    if transcript == nil then return nil, "Claude Code 대화 기록 파일을 찾지 못했어요" end
+    if transcript == nil then return nil, T("no_transcript") end
   else
     local why = cannot_fork(s)
     if why ~= nil then return nil, why end
     if entry(s.agent).latest and count > 1 then
-      return nil, s.title .. " 포크는 가장 최근 대화를 가져와서 한 번에 하나만 돼요"
+      return nil, T("latest_one", { agent = s.title })
     end
   end
 
@@ -730,7 +995,7 @@ local function launch(ctx, s, opts, new_session)
       windows[i] = { window_label = label(i), layout = layout(i) }
     end
     local r, e = rex.call("session.create", { label = base, initial_windows = windows })
-    if r == nil then return nil, "새 세션을 만들지 못했어요: " .. tostring(e) end
+    if r == nil then return nil, T("no_session", { error = tostring(e) }) end
     result.session_id = r.session_id
     for i, w in ipairs(r.initial_windows or {}) do
       result.windows[i] = { window_id = w.window_id, block_id = w.block_ids and w.block_ids[1], label = label(i) }
@@ -745,7 +1010,7 @@ local function launch(ctx, s, opts, new_session)
       focus = focus and i == 1,
       layout = layout(i),
     }
-    if w == nil then return nil, "탭을 만들지 못했어요: " .. tostring(e) end
+    if w == nil then return nil, T("no_tab", { error = tostring(e) }) end
     result.windows[i] = { window_id = w.window_id, block_id = w.block_ids and w.block_ids[1], label = label(i) }
   end
   return result
@@ -765,22 +1030,22 @@ local function target_items(s, with_details)
   if cannot_fork(s) == nil then
     local latest = entry(s.agent).latest
     items[#items + 1] = {
-      id = "tab", title = "새 탭에서 " .. s.title .. " 포크", icon = "terminal",
-      subtitle = latest and "이 폴더에서 가장 최근에 쓴 대화를 포크해요" or "이 대화를 이어받아요",
+      id = "tab", title = T("item_tab", { agent = s.title }), icon = "terminal",
+      subtitle = latest and T("item_latest_about") or T("item_tab_about"),
     }
     items[#items + 1] = {
-      id = "session", title = "새 Rex 세션에서 " .. s.title .. " 포크", icon = "plus",
-      subtitle = latest and "이 폴더에서 가장 최근에 쓴 대화를 포크해요" or "세션을 새로 만들어 포크",
+      id = "session", title = T("item_session", { agent = s.title }), icon = "plus",
+      subtitle = latest and T("item_latest_about") or T("item_session_about"),
     }
   end
   if s.agent == "claude" then
     items[#items + 1] = {
-      id = "agent", title = "다른 에이전트에게 넘기기", subtitle = "설치된 에이전트를 찾아서 골라요", icon = "link",
+      id = "agent", title = T("item_agent"), subtitle = T("item_agent_about"), icon = "link",
     }
   end
   if with_details and #items > 0 then
     items[#items + 1] = {
-      id = "details", title = "세부 설정…", subtitle = "이름, 개수, 에이전트에게 할 말", icon = "gear",
+      id = "details", title = T("item_details"), subtitle = T("item_details_about"), icon = "gear",
     }
   end
   return items
@@ -792,7 +1057,7 @@ local function tell(message, hint, timeout)
   rex.ui.pick{
     title = message,
     timeout = timeout,
-    items = { { id = "ok", title = "확인", subtitle = hint } },
+    items = { { id = "ok", title = T("ok"), subtitle = hint } },
   }
 end
 
@@ -811,13 +1076,12 @@ local function choose_agent(timeout)
     end
   end
   if #items == 0 then
-    tell("설치된 에이전트를 찾지 못했어요",
-      "rex do agent_fork_menu list=true 로 찾는 에이전트를 볼 수 있어요", timeout)
+    tell(T("no_installed_agent"), T("no_installed_agent_hint"), timeout)
     return nil, "no_agent"
   end
   return rex.ui.pick{
-    title = "어느 에이전트에게 넘길까요?",
-    placeholder = "설치된 에이전트",
+    title = T("agent_title"),
+    placeholder = T("agent_placeholder"),
     timeout = timeout,
     items = items,
   }
@@ -826,10 +1090,10 @@ end
 local STARTS = { tab = true, session = true, agent = true, details = true }
 
 -- Asks in the command palette where to fork, then forks. One choice is enough;
--- "세부 설정…" also asks for the name, and the count or what to tell the agent.
--- Every Rex app connected to the server shows the questions; the first answer
--- wins. args.client is set when a key opened the list; problems are then shown
--- in the palette too. args.start skips the first question.
+-- the details item also asks for the name, and the count or what to tell the
+-- agent. Every Rex app connected to the server shows the questions; the first
+-- answer wins. args.client is set when a key opened the list; problems are
+-- then shown in the palette too. args.start skips the first question.
 local function menu(ctx, args)
   if args.list == true then
     local found = {}
@@ -845,7 +1109,7 @@ local function menu(ctx, args)
         found = found[name] and found[name].found or false,
       }
     end
-    return { agents = out }
+    return { lang = LANG, agents = out }
   end
   local timeout = tonumber(args.timeout)
   -- Opened by a person, from a key or the palette: say what went wrong there,
@@ -857,31 +1121,31 @@ local function menu(ctx, args)
     error(problem, 0)
   end
   local s, err = find_agent(ctx.block_id)
-  if s == nil then fail(err, "포크할 에이전트가 돌고 있는 탭에서 눌러 주세요") end
+  if s == nil then fail(err, T("no_agent_in_tab_hint")) end
 
   local choice, why = args.start, nil
   if choice == nil or choice == "" then
     local items = target_items(s, true)
     if #items == 0 then fail(cannot_fork(s)) end
     choice, why = rex.ui.pick{
-      title = source_name(s) .. " 포크",
-      placeholder = "어디서 이어갈까요?",
+      title = T("list_title", { name = source_name(s) }),
+      placeholder = T("where"),
       timeout = timeout,
       items = items,
     }
     if choice == nil then return { cancelled = why } end
   elseif not STARTS[choice] then
-    fail("start는 tab, session, agent, details 가운데 하나예요: " .. tostring(choice))
+    fail(T("bad_start", { start = tostring(choice) }))
   elseif choice == "agent" and s.agent ~= "claude" then
-    fail("다른 에이전트에게 넘기기는 지금 Claude Code 탭에서만 돼요")
+    fail(T("claude_only"))
   end
   local details = choice == "details"
   if details then
     local items = target_items(s, false)
     if #items == 0 then fail(cannot_fork(s)) end
     choice, why = rex.ui.pick{
-      title = "세부 설정",
-      placeholder = "어디서 이어갈까요?",
+      title = T("details_title"),
+      placeholder = T("where"),
       timeout = timeout,
       items = items,
     }
@@ -895,37 +1159,36 @@ local function menu(ctx, args)
 
   if details then
     local name, why2 = rex.ui.input{
-      title = choice == "session" and "세션 이름" or "탭 이름",
+      title = choice == "session" and T("name_session") or T("name_tab"),
       value = default_label(s, opts.agent),
-      confirm = "다음",
+      confirm = T("next"),
       timeout = timeout,
     }
     if name == nil then return { cancelled = why2 } end
     opts.label = name
     if opts.agent ~= nil then
       local note, why3 = rex.ui.input{
-        title = agent_title(opts.agent) .. "에게 할 말",
-        placeholder = "비워 두면 기록을 읽고 정리한 뒤 지시를 기다려요",
-        confirm = "넘기기",
+        title = T("note_title", { agent = agent_title(opts.agent) }),
+        placeholder = T("note_placeholder"),
+        confirm = T("hand_off"),
         timeout = timeout,
       }
       if note == nil then return { cancelled = why3 } end
       opts.note = note
     elseif not entry(s.agent).latest then
+      local items = {}
+      for n = 1, 4 do items[n] = { id = tostring(n), title = T("count_item", { n = n }) } end
       local n, why4 = rex.ui.pick{
-        title = "몇 개 띄울까요?",
+        title = T("count_title"),
         timeout = timeout,
-        items = {
-          { id = "1", title = "1개" }, { id = "2", title = "2개" },
-          { id = "3", title = "3개" }, { id = "4", title = "4개" },
-        },
+        items = items,
       }
       if n == nil then return { cancelled = why4 } end
       opts.count = tonumber(n)
     end
   end
   local result, problem = launch(ctx, s, opts, choice == "session")
-  if result == nil then fail("포크하지 못했어요: " .. problem) end
+  if result == nil then fail(T("fork_failed", { error = problem })) end
   return result
 end
 
@@ -973,7 +1236,7 @@ function M.menu_key(opts)
     if opts.start ~= nil then argv[#argv + 1] = "start=" .. tostring(opts.start) end
     if opts.timeout ~= nil then argv[#argv + 1] = "timeout=" .. tostring(opts.timeout) end
     local h, e = rex.exec.start(argv, { detach = true, stdout = false, stderr = false })
-    if h == nil then error("포크 목록을 열지 못했어요: " .. tostring(e), 0) end
+    if h == nil then error(T("list_failed", { error = tostring(e) }), 0) end
     return true
   end
 end
@@ -985,30 +1248,30 @@ local FORK_ARGS = {
 
 rex.action{
   name = "agent_fork",
-  title = "에이전트 포크: 새 탭",
-  description = "탭에서 돌고 있는 에이전트를 이 세션의 새 탭에 포크해요. agent를 주면 Claude Code 대화를 그 에이전트에게 넘겨요.",
+  title = T("action_tab"),
+  description = T("action_tab_about"),
   category = "Agent",
-  keywords = "agent fork 포크 에이전트 claude codex resume tab",
+  keywords = "agent fork tab claude codex agy resume 에이전트 포크 새 탭",
   args = FORK_ARGS,
   run = function(ctx, args) return fork(ctx, args, false) end,
 }
 
 rex.action{
   name = "agent_fork_session",
-  title = "에이전트 포크: 새 세션",
-  description = "탭에서 돌고 있는 에이전트를 새 Rex 세션에 포크해요.",
+  title = T("action_session"),
+  description = T("action_session_about"),
   category = "Agent",
-  keywords = "agent fork 포크 에이전트 claude codex resume session",
+  keywords = "agent fork session claude codex agy resume 에이전트 포크 새 세션",
   args = FORK_ARGS,
   run = function(ctx, args) return fork(ctx, args, true) end,
 }
 
 rex.action{
   name = "agent_fork_menu",
-  title = "에이전트 포크…",
-  description = "새 탭, 새 세션, 다른 에이전트 가운데 어디서 이어갈지 고른 뒤 포크해요.",
+  title = T("action_menu"),
+  description = T("action_menu_about"),
   category = "Agent",
-  keywords = "agent fork 포크 에이전트 handoff 넘기기 menu",
+  keywords = "agent fork handoff menu 에이전트 포크 넘기기 목록",
   args = { client = "string?", timeout = "integer?", list = "boolean?", start = "string?", from = "string?" },
   run = function(ctx, args) return menu(ctx, args) end,
 }
